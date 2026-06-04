@@ -7,88 +7,73 @@
 
 'use strict';
 
-// ─── Domain / Settings ───────────────────────────────────────────────────────
 const DEFAULT_SETTINGS = Object.freeze({
     blink: false,
     width: 2,
     height: 20,
-    color: '#ffffff'
+    color: '#ffffff',
+    transitionMs: 80,
+    blinkInterval: 1000
 });
 
-// ─── Contracts (Abstractions) ─────────────────────────────────────────────────
-// SRP: each contract defines one responsibility.
-// DIP: high-level modules depend on these abstractions, not concretions.
+// ─── Contracts ───────────────────────────────────────────────────────────────
 
-/**
- * Contract for building CSS strings from settings.
- * @abstract
- */
-class ICssBuilder {
+class StyleBuilder {
     build(settings) {
-        throw new Error('ICssBuilder#build must be implemented');
+        throw new Error('StyleBuilder#build must be implemented');
     }
 }
 
-/**
- * Contract for injecting / updating / removing stylesheet blocks.
- * @abstract
- */
-class IStyleManager {
-    inject(css) { throw new Error('IStyleManager#inject must be implemented'); }
-    update(css)  { throw new Error('IStyleManager#update must be implemented'); }
-    remove()     { throw new Error('IStyleManager#remove must be implemented'); }
+class StyleSheet {
+    add(css) { throw new Error('StyleSheet#add must be implemented'); }
+    refresh(css) { throw new Error('StyleSheet#refresh must be implemented'); }
+    clear() { throw new Error('StyleSheet#clear must be implemented'); }
 }
 
-/**
- * Contract for the visual caret element.
- * @abstract
- */
-class ICaret {
-    setPosition(x, y, height) { throw new Error('ICaret#setPosition must be implemented'); }
-    applySettings(settings)   { throw new Error('ICaret#applySettings must be implemented'); }
-    show()                    { throw new Error('ICaret#show must be implemented'); }
-    hide()                    { throw new Error('ICaret#hide must be implemented'); }
-    destroy()                 { throw new Error('ICaret#destroy must be implemented'); }
+class CaretView {
+    moveTo(x, y, height) { throw new Error('CaretView#moveTo must be implemented'); }
+    updateStyle(settings) { throw new Error('CaretView#updateStyle must be implemented'); }
+    show() { throw new Error('CaretView#show must be implemented'); }
+    hide() { throw new Error('CaretView#hide must be implemented'); }
+    destroy() { throw new Error('CaretView#destroy must be implemented'); }
 }
 
-/**
- * Contract for observing selection / input changes.
- * @abstract
- */
-class ISelectionObserver {
-    start() { throw new Error('ISelectionObserver#start must be implemented'); }
-    stop()  { throw new Error('ISelectionObserver#stop must be implemented'); }
+class InputWatcher {
+    start() { throw new Error('InputWatcher#start must be implemented'); }
+    stop() { throw new Error('InputWatcher#stop must be implemented'); }
 }
 
-/**
- * Contract for persistent key-value storage.
- * @abstract
- */
-class IStorage {
-    load(key, defaultValue) { throw new Error('IStorage#load must be implemented'); }
-    save(key, value)          { throw new Error('IStorage#save must be implemented'); }
+class SettingsStore {
+    load(key, defaultValue) { throw new Error('SettingsStore#load must be implemented'); }
+    save(key, value) { throw new Error('SettingsStore#save must be implemented'); }
 }
 
-// ─── Concrete Implementations ────────────────────────────────────────────────
-// Each class has a single responsibility (SRP) and implements one contract.
+// ─── Implementations ─────────────────────────────────────────────────────────
 
-/** OCP: new CSS builders can be added without changing consumers. */
-class CaretCssBuilder extends ICssBuilder {
+class CaretStyleBuilder extends StyleBuilder {
     build(settings) {
-        const { blink = false, width = 2, height = 20, color = '#ffffff' } = settings;
+        const {
+            blink = false,
+            width = 2,
+            height = 20,
+            color = '#ffffff',
+            transitionMs = 80,
+            blinkInterval = 1000
+        } = settings;
+
         return `
         .smooth-caret {
             position: fixed;
             width: ${width}px;
             height: ${height}px;
             background-color: ${color};
-            transition: left 0.08s ease-out, top 0.08s ease-out;
+            transition: left ${transitionMs}ms ease-out, top ${transitionMs}ms ease-out;
             pointer-events: none;
             z-index: 999999;
             will-change: left, top;
             opacity: 1;
             visibility: visible;
-            ${blink ? 'animation: smoothCaretBlink 1s step-end infinite;' : ''}
+            ${blink ? `animation: smoothCaretBlink ${blinkInterval}ms step-end infinite;` : ''}
         }
         @keyframes smoothCaretBlink {
             0%, 100% { opacity: 1; }
@@ -101,23 +86,22 @@ class CaretCssBuilder extends ICssBuilder {
     }
 }
 
-/** Manages a <style> tag in the DOM. */
-class DomStyleManager extends IStyleManager {
+class DomStyleSheet extends StyleSheet {
     constructor(api = BdApi, id = 'SmoothCaretCSS') {
         super();
         this.api = api;
         this.id = id;
     }
 
-    inject(css) {
-        this._setContent(css);
+    add(css) {
+        this._inject(css);
     }
 
-    update(css) {
-        this._setContent(css);
+    refresh(css) {
+        this._inject(css);
     }
 
-    remove() {
+    clear() {
         if (this.api?.DOM?.removeStyle) {
             this.api.DOM.removeStyle(this.id);
             return;
@@ -126,7 +110,7 @@ class DomStyleManager extends IStyleManager {
         if (el) el.remove();
     }
 
-    _setContent(css) {
+    _inject(css) {
         if (this.api?.DOM?.addStyle) {
             this.api.DOM.addStyle(this.id, css);
             return;
@@ -141,96 +125,93 @@ class DomStyleManager extends IStyleManager {
     }
 }
 
-/** Renders a fixed-position caret <div> on the viewport. */
-class FixedPositionCaret extends ICaret {
+class ViewportCaret extends CaretView {
     constructor(className = 'smooth-caret') {
         super();
-        this._el = document.createElement('div');
-        this._el.className = className;
-        this._el.style.display = 'none';
-        document.body.appendChild(this._el);
+        this.el = document.createElement('div');
+        this.el.className = className;
+        this.el.style.display = 'none';
+        document.body.appendChild(this.el);
     }
 
-    setPosition(x, y, height) {
+    moveTo(x, y, height) {
         const rx = Math.round(x);
         const ry = Math.round(y);
         const rh = Math.round(height);
-        if (this._lastX !== rx || this._lastY !== ry || this._lastH !== rh) {
-            this._lastX = rx;
-            this._lastY = ry;
-            this._lastH = rh;
-            this._el.style.left = `${rx}px`;
-            this._el.style.top = `${ry}px`;
-            this._el.style.height = `${rh}px`;
+        if (this.lastX !== rx || this.lastY !== ry || this.lastH !== rh) {
+            this.lastX = rx;
+            this.lastY = ry;
+            this.lastH = rh;
+            this.el.style.left = `${rx}px`;
+            this.el.style.top = `${ry}px`;
+            this.el.style.height = `${rh}px`;
         }
     }
 
-    applySettings({ width, height, color } = {}) {
-        if (width != null) this._el.style.width = typeof width === 'number' ? `${width}px` : width;
-        if (height != null) this._el.style.height = typeof height === 'number' ? `${height}px` : height;
-        if (color != null) this._el.style.backgroundColor = color;
+    updateStyle({ width, height, color } = {}) {
+        if (width != null) this.el.style.width = typeof width === 'number' ? `${width}px` : width;
+        if (height != null) this.el.style.height = typeof height === 'number' ? `${height}px` : height;
+        if (color != null) this.el.style.backgroundColor = color;
     }
 
     show() {
-        this._el.style.display = 'block';
+        this.el.style.display = 'block';
     }
 
     hide() {
-        this._el.style.display = 'none';
+        this.el.style.display = 'none';
     }
 
     destroy() {
-        if (this._el) this._el.remove();
+        if (this.el) this.el.remove();
     }
 }
 
-/** Observes user interactions that may move the caret. */
-class SelectionChangeObserver extends ISelectionObserver {
+class SelectionWatcher extends InputWatcher {
     constructor(callback) {
         super();
-        this._callback = callback;
-        this._bound = this._onEvent.bind(this);
+        this.callback = callback;
+        this.boundHandler = this._handleEvent.bind(this);
     }
 
     start() {
-        document.addEventListener('selectionchange', this._bound);
-        document.addEventListener('keyup', this._bound);
-        document.addEventListener('click', this._bound);
-        document.addEventListener('input', this._bound, true);
+        document.addEventListener('selectionchange', this.boundHandler);
+        document.addEventListener('keyup', this.boundHandler);
+        document.addEventListener('click', this.boundHandler);
+        document.addEventListener('input', this.boundHandler, true);
     }
 
     stop() {
-        document.removeEventListener('selectionchange', this._bound);
-        document.removeEventListener('keyup', this._bound);
-        document.removeEventListener('click', this._bound);
-        document.removeEventListener('input', this._bound, true);
+        document.removeEventListener('selectionchange', this.boundHandler);
+        document.removeEventListener('keyup', this.boundHandler);
+        document.removeEventListener('click', this.boundHandler);
+        document.removeEventListener('input', this.boundHandler, true);
     }
 
-    _onEvent() {
-        if (typeof this._callback === 'function') this._callback();
+    _handleEvent() {
+        if (typeof this.callback === 'function') this.callback();
     }
 }
 
-/** Stores settings via BetterDiscord API with localStorage fallback. */
-class BetterDiscordStorage extends IStorage {
+class BetterDiscordStore extends SettingsStore {
     constructor(pluginName = 'SmoothCaret') {
         super();
-        this._pluginName = pluginName;
+        this.pluginName = pluginName;
     }
 
     load(key, defaultValue) {
         try {
             if (typeof BdApi !== 'undefined') {
                 if (BdApi.loadData) {
-                    const d = BdApi.loadData(this._pluginName, key);
-                    if (d !== undefined && d !== null) return d;
+                    const data = BdApi.loadData(this.pluginName, key);
+                    if (data !== undefined && data !== null) return data;
                 }
                 if (BdApi.getData) {
-                    const d = BdApi.getData(this._pluginName, key);
-                    if (d !== undefined && d !== null) return d;
+                    const data = BdApi.getData(this.pluginName, key);
+                    if (data !== undefined && data !== null) return data;
                 }
             }
-            const raw = localStorage.getItem(`${this._pluginName}.${key}`);
+            const raw = localStorage.getItem(`${this.pluginName}.${key}`);
             return raw ? JSON.parse(raw) : defaultValue;
         } catch {
             return defaultValue;
@@ -241,92 +222,82 @@ class BetterDiscordStorage extends IStorage {
         try {
             if (typeof BdApi !== 'undefined') {
                 if (BdApi.saveData) {
-                    BdApi.saveData(this._pluginName, key, value);
+                    BdApi.saveData(this.pluginName, key, value);
                     return;
                 }
                 if (BdApi.setData) {
-                    BdApi.setData(this._pluginName, key, value);
+                    BdApi.setData(this.pluginName, key, value);
                     return;
                 }
             }
-            localStorage.setItem(`${this._pluginName}.${key}`, JSON.stringify(value));
+            localStorage.setItem(`${this.pluginName}.${key}`, JSON.stringify(value));
         } catch {
             /* swallow */
         }
     }
 }
 
-// ─── Factory ─────────────────────────────────────────────────────────────────
-// DIP: consumers ask the factory for defaults instead of hard-coding new X().
-
-function createDefaultDependencies(settings) {
+function createDefaults() {
     return {
-        cssBuilder: new CaretCssBuilder(),
-        styleManager: new DomStyleManager(),
-        caret: new FixedPositionCaret(),
-        observerFactory: (cb) => new SelectionChangeObserver(cb),
-        storage: new BetterDiscordStorage()
+        styleBuilder: new CaretStyleBuilder(),
+        styleSheet: new DomStyleSheet(),
+        caretView: new ViewportCaret(),
+        watcherFactory: (cb) => new SelectionWatcher(cb),
+        store: new BetterDiscordStore()
     };
 }
 
-// ─── High-Level Module ──────────────────────────────────────────────────────
-// Depends ONLY on abstractions (DIP). Coordinates them without knowing internals.
-
 class SmoothCaret {
     constructor({
-        cssBuilder,
-        styleManager,
-        caret,
-        observerFactory,
-        storage,
+        styleBuilder,
+        styleSheet,
+        caretView,
+        watcherFactory,
+        store,
         defaultSettings = DEFAULT_SETTINGS
     } = {}) {
-        this._defaultSettings = defaultSettings;
-        this._storage = storage || new BetterDiscordStorage();
-        this._settings = Object.assign({}, this._defaultSettings, this._storage.load('settings', {}));
+        this.defaultSettings = defaultSettings;
+        this.store = store || new BetterDiscordStore();
+        this.settings = Object.assign({}, this.defaultSettings, this.store.load('settings', {}));
 
-        this._cssBuilder = cssBuilder || new CaretCssBuilder();
-        this._styleManager = styleManager || new DomStyleManager();
-        this._caret = caret || new FixedPositionCaret();
-        this._observerFactory = observerFactory || ((cb) => new SelectionChangeObserver(cb));
+        this.styleBuilder = styleBuilder || new CaretStyleBuilder();
+        this.styleSheet = styleSheet || new DomStyleSheet();
+        this.caretView = caretView || new ViewportCaret();
+        this.watcherFactory = watcherFactory || ((cb) => new SelectionWatcher(cb));
 
-        this._pollId = null;
-        this._onFocus = null;
+        this.pollId = null;
+        this.focusHandler = null;
 
-        this._updateCaret = this._updateCaret.bind(this);
+        this.syncCaretPosition = this.syncCaretPosition.bind(this);
     }
 
-    // ─── Lifecycle ───
-
     start() {
-        const css = this._cssBuilder.build(this._settings);
-        this._styleManager.inject(css);
-        this._caret.applySettings(this._settings);
+        const css = this.styleBuilder.build(this.settings);
+        this.styleSheet.add(css);
+        this.caretView.updateStyle(this.settings);
 
-        this._observer = this._observerFactory(this._updateCaret);
-        this._observer.start();
+        this.watcher = this.watcherFactory(this.syncCaretPosition);
+        this.watcher.start();
 
-        this._pollCaret = () => {
-            this._updateCaret();
-            this._pollId = requestAnimationFrame(this._pollCaret);
+        this.pollCaret = () => {
+            this.syncCaretPosition();
+            this.pollId = requestAnimationFrame(this.pollCaret);
         };
-        this._pollId = requestAnimationFrame(this._pollCaret);
+        this.pollId = requestAnimationFrame(this.pollCaret);
 
-        this._onFocus = () => this._updateCaret();
-        document.addEventListener('focusin', this._onFocus);
+        this.focusHandler = () => this.syncCaretPosition();
+        document.addEventListener('focusin', this.focusHandler);
 
-        this._updateCaret();
+        this.syncCaretPosition();
     }
 
     stop() {
-        if (this._pollId) cancelAnimationFrame(this._pollId);
-        if (this._onFocus) document.removeEventListener('focusin', this._onFocus);
-        if (this._observer) this._observer.stop();
-        if (this._caret) this._caret.destroy();
-        if (this._styleManager) this._styleManager.remove();
+        if (this.pollId) cancelAnimationFrame(this.pollId);
+        if (this.focusHandler) document.removeEventListener('focusin', this.focusHandler);
+        if (this.watcher) this.watcher.stop();
+        if (this.caretView) this.caretView.destroy();
+        if (this.styleSheet) this.styleSheet.clear();
     }
-
-    // ─── Settings Panel ───
 
     getSettingsPanel() {
         const panel = document.createElement('div');
@@ -336,45 +307,49 @@ class SmoothCaret {
         title.textContent = 'SmoothCaret Settings';
         panel.appendChild(title);
 
-        // Blink
-        panel.appendChild(this._createToggle('Enable caret blink', this._settings.blink, (v) => {
-            this._settings.blink = v;
-            this._persistAndApply();
+        panel.appendChild(this.buildToggle('Enable caret blink', this.settings.blink, (v) => {
+            this.settings.blink = v;
+            this.saveAndRefresh();
         }));
 
-        // Width
-        panel.appendChild(this._createNumberInput('Width (px):', this._settings.width, 1, (v) => {
-            this._settings.width = v || this._defaultSettings.width;
-            this._persistAndApply();
+        panel.appendChild(this.buildNumberField('Width (px):', this.settings.width, 1, (v) => {
+            this.settings.width = v || this.defaultSettings.width;
+            this.saveAndRefresh();
         }));
 
-        // Height
-        panel.appendChild(this._createNumberInput('Height (px):', this._settings.height, 4, (v) => {
-            this._settings.height = v || this._defaultSettings.height;
-            this._persistAndApply();
+        panel.appendChild(this.buildNumberField('Height (px):', this.settings.height, 4, (v) => {
+            this.settings.height = v || this.defaultSettings.height;
+            this.saveAndRefresh();
         }));
 
-        // Color
-        panel.appendChild(this._createTextInput('Color:', this._settings.color, 'CSS color or var(...)', (v) => {
-            this._settings.color = v || this._defaultSettings.color;
-            this._persistAndApply();
+        panel.appendChild(this.buildColorField('Color:', this.settings.color, (v) => {
+            this.settings.color = v || this.defaultSettings.color;
+            this.saveAndRefresh();
         }));
 
-        // Reset
+        panel.appendChild(this.buildNumberField('Transition (ms):', this.settings.transitionMs, 0, (v) => {
+            this.settings.transitionMs = v ?? this.defaultSettings.transitionMs;
+            this.saveAndRefresh();
+        }));
+
+        panel.appendChild(this.buildNumberField('Blink interval (ms):', this.settings.blinkInterval, 100, (v) => {
+            this.settings.blinkInterval = v ?? this.defaultSettings.blinkInterval;
+            this.saveAndRefresh();
+        }));
+
         const resetBtn = document.createElement('button');
         resetBtn.textContent = 'Reset to defaults';
         resetBtn.style.marginTop = '8px';
         resetBtn.addEventListener('click', () => {
-            this._settings = Object.assign({}, this._defaultSettings);
-            this._persistAndApply();
-            // Refresh panel (re-open to see changes)
+            this.settings = Object.assign({}, this.defaultSettings);
+            this.saveAndRefresh();
         });
         panel.appendChild(resetBtn);
 
         return panel;
     }
 
-    _createToggle(labelText, checked, onChange) {
+    buildToggle(labelText, checked, onChange) {
         const row = document.createElement('div');
         row.style.marginBottom = '8px';
         const label = document.createElement('label');
@@ -389,7 +364,7 @@ class SmoothCaret {
         return row;
     }
 
-    _createNumberInput(labelText, value, min, onChange) {
+    buildNumberField(labelText, value, min, onChange) {
         const row = document.createElement('div');
         row.style.marginBottom = '8px';
         const label = document.createElement('label');
@@ -405,75 +380,102 @@ class SmoothCaret {
         return row;
     }
 
-    _createTextInput(labelText, value, placeholder, onChange) {
+    buildColorField(labelText, value, onChange) {
         const row = document.createElement('div');
         row.style.marginBottom = '8px';
+        row.style.display = 'flex';
+        row.style.alignItems = 'center';
+        row.style.gap = '6px';
+
         const label = document.createElement('label');
         label.style.marginRight = '8px';
         label.textContent = labelText;
-        const input = document.createElement('input');
-        input.type = 'text';
-        input.value = value;
-        input.placeholder = placeholder;
-        input.addEventListener('change', () => onChange(input.value));
+
+        const colorPicker = document.createElement('input');
+        colorPicker.type = 'color';
+        colorPicker.value = /^#[0-9A-Fa-f]{6}$/.test(value) ? value : '#ffffff';
+        colorPicker.style.width = '32px';
+        colorPicker.style.height = '24px';
+        colorPicker.style.padding = '0';
+        colorPicker.style.border = 'none';
+        colorPicker.style.cursor = 'pointer';
+
+        const textInput = document.createElement('input');
+        textInput.type = 'text';
+        textInput.value = value;
+        textInput.placeholder = 'CSS color or var(...)';
+        textInput.style.flex = '1';
+
+        colorPicker.addEventListener('input', () => {
+            textInput.value = colorPicker.value;
+            onChange(colorPicker.value);
+        });
+
+        textInput.addEventListener('change', () => {
+            const v = textInput.value;
+            if (/^#[0-9A-Fa-f]{6}$/.test(v)) {
+                colorPicker.value = v;
+            }
+            onChange(v);
+        });
+
         row.appendChild(label);
-        row.appendChild(input);
+        row.appendChild(colorPicker);
+        row.appendChild(textInput);
         return row;
     }
 
-    _persistAndApply() {
-        this._saveSettings();
-        this._applySettings();
+    saveAndRefresh() {
+        this.saveSettings();
+        this.refreshStyle();
     }
 
-    _saveSettings() {
+    saveSettings() {
         try {
-            this._storage.save('settings', this._settings);
+            this.store.save('settings', this.settings);
         } catch {
             /* swallow */
         }
     }
 
-    _applySettings() {
-        if (!this._styleManager) return;
-        const css = this._cssBuilder.build(this._settings);
-        this._styleManager.update(css);
-        if (this._caret) this._caret.applySettings(this._settings);
+    refreshStyle() {
+        if (!this.styleSheet) return;
+        const css = this.styleBuilder.build(this.settings);
+        this.styleSheet.refresh(css);
+        if (this.caretView) this.caretView.updateStyle(this.settings);
     }
 
-    // ─── Caret Positioning ───
-
-    _updateCaret() {
+    syncCaretPosition() {
         const selection = window.getSelection();
         if (!selection || selection.rangeCount === 0) {
-            this._caret.hide();
+            this.caretView.hide();
             return;
         }
 
         const range = selection.getRangeAt(0);
-        const editor = this._findEditor(range.commonAncestorContainer);
+        const editor = this.findTextEditor(range.commonAncestorContainer);
         if (!editor) {
-            this._caret.hide();
+            this.caretView.hide();
             return;
         }
 
         if (!selection.isCollapsed) {
-            this._caret.hide();
+            this.caretView.hide();
             return;
         }
 
         const rect = range.getBoundingClientRect();
         if (!rect) {
-            this._caret.hide();
+            this.caretView.hide();
             return;
         }
 
-        const height = rect.height || parseInt(window.getComputedStyle(editor).lineHeight, 10) || this._settings.height || 20;
-        this._caret.setPosition(rect.left, rect.top, height);
-        this._caret.show();
+        const height = rect.height || parseInt(window.getComputedStyle(editor).lineHeight, 10) || this.settings.height || 20;
+        this.caretView.moveTo(rect.left, rect.top, height);
+        this.caretView.show();
     }
 
-    _findEditor(node) {
+    findTextEditor(node) {
         while (node) {
             if (node.nodeType === 1) {
                 const el = node;
